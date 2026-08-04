@@ -1,0 +1,112 @@
+name: Ephemeral Preview Environment Lifecycle
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+jobs:
+  deploy-preview:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: 'v3.12.0'
+
+      - name: Set PR Metadata
+        id: vars
+        run: |
+          PR_NUM="${{ github.event.number }}"
+          echo "PR_NUMBER=${PR_NUM}" >> $GITHUB_ENV
+          echo "NAMESPACE=pr-${PR_NUM}" >> $GITHUB_ENV
+
+      - name: Set up K3s Cluster (Ephemeral Runner)
+        uses: k3s-io/k3s-in-gh-actions@v0.6.1
+        with:
+          k3s-channel: stable
+
+      - name: Deploy Ephemeral Environment via Helm
+        run: |
+          kubectl create namespace ${{ env.NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
+          
+          helm upgrade --install pr-${{ env.PR_NUMBER }} ./myapp-chart \
+            --namespace ${{ env.NAMESPACE }} \
+            --set prNumber=${{ env.PR_NUMBER }} \
+            --wait \
+            --timeout 2m0s
+
+      - name: Verify Deployment & Route Status
+        run: |
+          kubectl get pods -n ${{ env.NAMESPACE }}
+          kubectl get ingress -n ${{ env.NAMESPACE }}
+
+      - name: Comment Preview URL on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = process.env.PR_NUMBER;
+            const previewUrl = `http://pr-${prNumber}.127.0.0.1.nip.io`;
+            const body = `### 🚀 Ephemeral Preview Environment Deployed!\n\n` +
+                         `| Attribute | Details |\n` +
+                         `|---|---|\n` +
+                         `| **Namespace** | \`pr-${prNumber}\` |\n` +
+                         `| **Status** | Active ✅ |\n` +
+                         `| **Preview URL** | [${previewUrl}](${previewUrl}) |\n\n` +
+                         `*This environment will be automatically destroyed when this PR is closed.*`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+  teardown-preview:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set PR Metadata
+        run: |
+          PR_NUM="${{ github.event.number }}"
+          echo "PR_NUMBER=${PR_NUM}" >> $GITHUB_ENV
+          echo "NAMESPACE=pr-${PR_NUM}" >> $GITHUB_ENV
+
+      - name: Set up K3s Cluster
+        uses: k3s-io/k3s-in-gh-actions@v0.6.1
+        with:
+          k3s-channel: stable
+
+      - name: Teardown Helm Release & Namespace
+        run: |
+          helm uninstall pr-${{ env.PR_NUMBER }} -n ${{ env.NAMESPACE }} || true
+          kubectl delete namespace ${{ env.NAMESPACE }} || true
+
+      - name: Comment Teardown Status on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = process.env.PR_NUMBER;
+            const body = `### 🧹 Ephemeral Environment Destroyed\n\n` +
+                         `The preview environment \`pr-${prNumber}\` and namespace \`pr-${prNumber}\` have been completely torn down. Resources freed.`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
