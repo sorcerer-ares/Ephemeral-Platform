@@ -1,0 +1,4 @@
+aws_region           = "ap-south-1"
+github_repository    = "sorcerer-ares/Dev-x-Platform"
+ecr_repository_name  = "ephemeral-platform"
+existing_instance_id = "i-005c9b6a5f6851ad9"

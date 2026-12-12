@@ -16,7 +16,7 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: {{ .Release.Name }}-myapp-chart
+                name: {{ include "myapp-chart.fullname" . }}
                 port:
                   number: {{ .Values.service.port }}
 {{- end }}

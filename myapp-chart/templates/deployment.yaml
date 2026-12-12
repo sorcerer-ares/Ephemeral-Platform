@@ -40,6 +40,12 @@ spec:
           {{- end }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.customHtmlConfig }}
+          volumeMounts:
+            - name: html-volume
+              mountPath: /usr/share/nginx/html/index.html
+              subPath: index.html
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
@@ -52,17 +58,13 @@ spec:
           readinessProbe:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with .Values.resources }}
           resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          {{- with .Values.volumeMounts }}
-          volumeMounts:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-      {{- with .Values.volumes }}
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- if .Values.customHtmlConfig }}
       volumes:
-        {{- toYaml . | nindent 8 }}
+        - name: html-volume
+          configMap:
+            name: {{ .Release.Name }}-html-config
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

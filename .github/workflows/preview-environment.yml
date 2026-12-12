@@ -4,60 +4,107 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
 
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
 jobs:
-  deploy-preview:
-    if: github.event.action != 'closed'
+  check-fork:
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
+    steps:
+      - name: Notify Fork Restriction
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = `### ⚠️ Ephemeral Preview Skipped\n\n` +
+                         `Preview environments cannot be deployed from fork pull requests due to AWS security boundaries.`;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+  deploy-preview:
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ap-south-1
+      AWS_INSTANCE_ID: i-005c9b6a5f6851ad9
+      ECR_REGISTRY: 357919579947.dkr.ecr.ap-south-1.amazonaws.com
+      ECR_REPOSITORY: ephemeral-platform
+      INGRESS_HOST_SUFFIX: 13.127.119.179.nip.io
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Helm
-        uses: azure/setup-helm@v3
-        with:
-          version: 'v3.12.0'
-
-      - name: Set PR Metadata
-        id: vars
+      - name: Validate Inputs and Set PR Metadata
+        id: metadata
         run: |
           PR_NUM="${{ github.event.number }}"
+          if ! [[ "${PR_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "Error: Invalid PR number '${PR_NUM}'." >&2
+            exit 1
+          fi
+
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          IMAGE_TAG="pr-${PR_NUM}-${SHORT_SHA}"
+          if ! [[ "${IMAGE_TAG}" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+            echo "Error: Invalid image tag '${IMAGE_TAG}'." >&2
+            exit 1
+          fi
+
           echo "PR_NUMBER=${PR_NUM}" >> $GITHUB_ENV
-          echo "NAMESPACE=pr-${PR_NUM}" >> $GITHUB_ENV
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
+          echo "Preview target: pr-${PR_NUM}.${INGRESS_HOST_SUFFIX}"
 
-      - name: Set up K3s Cluster (Ephemeral Runner)
-        uses: k3s-io/k3s-in-gh-actions@v0.6.1
+      - name: Configure AWS Credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          k3s-channel: stable
+          role-to-assume: ${{ vars.AWS_ROLE_ARN || 'arn:aws:iam::357919579947:role/github-actions-preview-deployer' }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
 
-      - name: Deploy Ephemeral Environment via Helm
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and Push Docker Image to ECR
         run: |
-          kubectl create namespace ${{ env.NAMESPACE }} --dry-run=client -o yaml | kubectl apply -f -
-          
-          helm upgrade --install pr-${{ env.PR_NUMBER }} ./myapp-chart \
-            --namespace ${{ env.NAMESPACE }} \
-            --set prNumber=${{ env.PR_NUMBER }} \
-            --wait \
-            --timeout 2m0s
+          IMAGE_URI="${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}"
+          echo "Building container: ${IMAGE_URI}"
+          docker build -t "${IMAGE_URI}" .
+          echo "Pushing container to ECR..."
+          docker push "${IMAGE_URI}"
 
-      - name: Verify Deployment & Route Status
+      - name: Deploy Ephemeral Environment via SSM
+        id: deploy_ssm
         run: |
-          kubectl get pods -n ${{ env.NAMESPACE }}
-          kubectl get ingress -n ${{ env.NAMESPACE }}
+          ./scripts/deploy-preview.sh \
+            "${{ env.PR_NUMBER }}" \
+            "${{ env.IMAGE_TAG }}" \
+            "${{ env.AWS_INSTANCE_ID }}" \
+            "${{ env.AWS_REGION }}" \
+            "${{ env.INGRESS_HOST_SUFFIX }}"
 
-      - name: Comment Preview URL on PR
+      - name: Comment Preview URL on PR (Success)
+        if: success()
         uses: actions/github-script@v7
         with:
           script: |
             const prNumber = process.env.PR_NUMBER;
-            const previewUrl = `http://pr-${prNumber}.127.0.0.1.nip.io`;
+            const hostSuffix = process.env.INGRESS_HOST_SUFFIX;
+            const imageTag = process.env.IMAGE_TAG;
+            const previewUrl = `http://pr-${prNumber}.${hostSuffix}`;
             const body = `### 🚀 Ephemeral Preview Environment Deployed!\n\n` +
                          `| Attribute | Details |\n` +
                          `|---|---|\n` +
+                         `| **PR Number** | \`#${prNumber}\` |\n` +
                          `| **Namespace** | \`pr-${prNumber}\` |\n` +
+                         `| **Image Tag** | \`${imageTag}\` |\n` +
                          `| **Status** | Active ✅ |\n` +
                          `| **Preview URL** | [${previewUrl}](${previewUrl}) |\n\n` +
                          `*This environment will be automatically destroyed when this PR is closed.*`;
@@ -69,34 +116,61 @@ jobs:
               body: body
             });
 
+      - name: Comment Deployment Failure on PR
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const prNumber = process.env.PR_NUMBER;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `### ❌ Ephemeral Preview Environment Deployment Failed\n\n` +
+                         `The preview deployment for PR #${prNumber} failed.\n\n` +
+                         `Please review the [Workflow Run Logs](${runUrl}) for error details.`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
   teardown-preview:
-    if: github.event.action == 'closed'
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: write
+    env:
+      AWS_REGION: ap-south-1
+      AWS_INSTANCE_ID: i-005c9b6a5f6851ad9
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set PR Metadata
+      - name: Validate Inputs and Set PR Metadata
+        id: metadata
         run: |
           PR_NUM="${{ github.event.number }}"
+          if ! [[ "${PR_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "Error: Invalid PR number '${PR_NUM}'." >&2
+            exit 1
+          fi
           echo "PR_NUMBER=${PR_NUM}" >> $GITHUB_ENV
-          echo "NAMESPACE=pr-${PR_NUM}" >> $GITHUB_ENV
 
-      - name: Set up K3s Cluster
-        uses: k3s-io/k3s-in-gh-actions@v0.6.1
+      - name: Configure AWS Credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
         with:
-          k3s-channel: stable
+          role-to-assume: ${{ vars.AWS_ROLE_ARN || 'arn:aws:iam::357919579947:role/github-actions-preview-deployer' }}
+          aws-region: ${{ env.AWS_REGION }}
+          audience: sts.amazonaws.com
 
-      - name: Teardown Helm Release & Namespace
+      - name: Teardown Ephemeral Environment via SSM
         run: |
-          helm uninstall pr-${{ env.PR_NUMBER }} -n ${{ env.NAMESPACE }} || true
-          kubectl delete namespace ${{ env.NAMESPACE }} || true
+          ./scripts/teardown-preview.sh \
+            "${{ env.PR_NUMBER }}" \
+            "${{ env.AWS_INSTANCE_ID }}" \
+            "${{ env.AWS_REGION }}"
 
       - name: Comment Teardown Status on PR
+        if: always()
         uses: actions/github-script@v7
         with:
           script: |

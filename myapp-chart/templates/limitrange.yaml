@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ include "myapp-chart.fullname" . }}-limitrange
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "myapp-chart.labels" . | nindent 4 }}
+spec:
+  limits:
+    - default:
+        cpu: {{ .Values.limitRange.defaultCpu | default "200m" | quote }}
+        memory: {{ .Values.limitRange.defaultMemory | default "256Mi" | quote }}
+      defaultRequest:
+        cpu: {{ .Values.limitRange.defaultRequestCpu | default "100m" | quote }}
+        memory: {{ .Values.limitRange.defaultRequestMemory | default "128Mi" | quote }}
+      type: Container
