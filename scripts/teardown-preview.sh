@@ -5,6 +5,10 @@ set -euo pipefail
 # Teardown Ephemeral Preview Environment (AWS Cloud or Local Floci/K3d)
 # ==============================================================================
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib-aws.sh
+source "${SCRIPT_DIR}/lib-aws.sh"
+
 MODE="${DEPLOY_MODE:-cloud}"
 
 if [ "${1:-}" = "--local" ] || [ "${1:-}" = "--floci" ]; then
@@ -15,7 +19,7 @@ elif [ "${FLOCI:-false}" = "true" ] || [ "${LOCAL:-false}" = "true" ]; then
 fi
 
 PR_NUMBER="${1:-}"
-INSTANCE_ID="${2:-${AWS_INSTANCE_ID:-i-005c9b6a5f6851ad9}}"
+EXPLICIT_INSTANCE_ID="${2:-}"
 REGION="${3:-${AWS_REGION:-ap-south-1}}"
 
 if [ -z "${PR_NUMBER}" ] || ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
@@ -41,13 +45,15 @@ if [ "${MODE}" = "local" ]; then
   echo "=== [Local] Deleting namespace ${NAMESPACE} ==="
   kubectl delete namespace "${NAMESPACE}" --wait=false 2>/dev/null || true
 
-  echo "✅ Local ephemeral preview environment for PR #${PR_NUMBER} has been torn down."
+  echo "Local ephemeral preview environment for PR #${PR_NUMBER} has been torn down."
   exit 0
 fi
 
 # ==============================================================================
 # AWS CLOUD TEARDOWN
 # ==============================================================================
+INSTANCE_ID=$(resolve_ec2_instance_id "${REGION}" "${EXPLICIT_INSTANCE_ID}")
+
 echo "============================================================"
 echo "Initiating AWS CLOUD Teardown for PR #${PR_NUMBER}"
 echo "Target Instance:  ${INSTANCE_ID} (${REGION})"
@@ -78,77 +84,8 @@ EOF
 )
 
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__PR_NUMBER__/${PR_NUMBER}}"
-REMOTE_B64=$(echo "${REMOTE_SCRIPT}" | base64 -w 0)
-SHELL_EXEC="echo \"${REMOTE_B64}\" | base64 -d | bash"
-
-PARAMETERS_JSON=$(python3 -c '
-import json, sys
-print(json.dumps({"commands": [sys.argv[1]]}))
-' "${SHELL_EXEC}")
 
 echo "Sending teardown command to SSM..."
+dispatch_and_wait_ssm "${INSTANCE_ID}" "${REGION}" "Teardown preview for PR #${PR_NUMBER}" "${REMOTE_SCRIPT}" 30 2
 
-COMMAND_ID=$(aws ssm send-command \
-  --instance-ids "${INSTANCE_ID}" \
-  --document-name "AWS-RunShellScript" \
-  --parameters "${PARAMETERS_JSON}" \
-  --comment "Teardown preview for PR #${PR_NUMBER}" \
-  --region "${REGION}" \
-  --query "Command.CommandId" \
-  --output text)
-
-echo "SSM Command dispatched: ${COMMAND_ID}"
-echo "Polling execution status..."
-
-MAX_ATTEMPTS=30
-INTERVAL=2
-STATUS="Pending"
-
-for ((i=1; i<=MAX_ATTEMPTS; i++)); do
-  sleep "${INTERVAL}"
-  
-  INVOCATION_RAW=$(aws ssm get-command-invocation \
-    --command-id "${COMMAND_ID}" \
-    --instance-id "${INSTANCE_ID}" \
-    --region "${REGION}" \
-    --output json 2>/dev/null || echo "{}")
-  
-  PARSED=$(python3 -c '
-import json, sys
-try:
-    data = json.loads(sys.argv[1])
-    status = data.get("Status", "Pending")
-    code = data.get("ResponseCode", -1)
-    stdout = data.get("StandardOutputContent", "")
-    stderr = data.get("StandardErrorContent", "")
-    print(f"{status}\t{code}")
-    if status in ["Success", "Failed", "Cancelled", "TimedOut"]:
-        print("---STDOUT---")
-        print(stdout)
-        print("---STDERR---")
-        print(stderr)
-except Exception as e:
-    print(f"Error\t-1")
-' "${INVOCATION_RAW}")
-  
-  STATUS=$(echo "${PARSED}" | head -n 1 | cut -f 1)
-  RESPONSE_CODE=$(echo "${PARSED}" | head -n 1 | cut -f 2)
-  
-  if [ "${STATUS}" = "Success" ] || [ "${STATUS}" = "Failed" ] || [ "${STATUS}" = "Cancelled" ] || [ "${STATUS}" = "TimedOut" ]; then
-    echo "Command finished with status: ${STATUS}"
-    echo "${PARSED}" | tail -n +2
-    
-    if [ "${STATUS}" = "Success" ] && [ "${RESPONSE_CODE}" -eq 0 ]; then
-      echo "✅ Ephemeral preview environment for PR #${PR_NUMBER} has been torn down."
-      exit 0
-    else
-      echo "❌ Teardown failed on remote host with response code ${RESPONSE_CODE}." >&2
-      exit 1
-    fi
-  fi
-  
-  echo "Attempt ${i}/${MAX_ATTEMPTS}: Status is ${STATUS}..."
-done
-
-echo "❌ Timeout waiting for SSM command ${COMMAND_ID} to complete." >&2
-exit 1
+echo "Ephemeral preview environment for PR #${PR_NUMBER} has been torn down."

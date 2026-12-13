@@ -6,7 +6,7 @@ featureMessage: "Main Production Branch Content"
 replicaCount: 1
 
 image:
-  repository: 357919579947.dkr.ecr.ap-south-1.amazonaws.com/ephemeral-platform
+  repository: ephemeral-platform
   pullPolicy: IfNotPresent
   tag: "latest"
 
@@ -36,7 +36,7 @@ service:
 ingress:
   enabled: true
   className: "traefik"
-  hostSuffix: "13.127.119.179.nip.io"
+  hostSuffix: "127.0.0.1.nip.io"
   annotations: {}
 
 httpRoute:

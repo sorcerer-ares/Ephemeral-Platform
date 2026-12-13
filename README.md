@@ -35,11 +35,11 @@ The platform uses a single-node **K3s** cluster on an AWS EC2 instance. All depl
 +-----------------------+                                                      +-----------+-----------+
                                                                                            |
                                         +--------------------------------------------------+
-                                        | (Image Pull via IAM Instance Profile)
+                                        | (ECR login token via EC2 IAM Instance Profile)
                                         v
 +--------------------------------------------------------------------------------------------------+
-| AWS EC2 Instance (i-005c9b6a5f6851ad9 - m7i-flex.large in ap-south-1)                           |
-| Public IP: 13.127.119.179 | Security Group: Port 80 Open, Port 6443 Closed, Port 22 Closed       |
+| AWS EC2 Instance (Terraform-managed, tagged Role=ephemeral-preview-host)                         |
+| Elastic IP: <EC2_PUBLIC_IP> | Security Group: Port 80/443 Open, Port 6443 Closed, Port 22 Closed |
 |                                                                                                  |
 |   +------------------------------------------------------------------------------------------+   |
 |   | AWS Systems Manager (SSM) Agent                                                          |   |
@@ -48,7 +48,7 @@ The platform uses a single-node **K3s** cluster on an AWS EC2 instance. All depl
 |                                                 |                                                |
 |                                                 v                                                |
 |   +------------------------------------------------------------------------------------------+   |
-|   | Single-Node K3s Cluster (v1.37.2+k3s1)                                                   |   |
+|   | Single-Node K3s Cluster (bootstrapped via cloud-init user_data)                          |   |
 |   | Control Plane listening locally (127.0.0.1:6443)                                         |   |
 |   |                                                                                          |   |
 |   |   +----------------------------------------------------------------------------------+   |   |
@@ -125,15 +125,17 @@ The platform uses a single-node **K3s** cluster on an AWS EC2 instance. All depl
 │       ├── service.yaml
 │       └── serviceaccount.yaml
 ├── scripts/
+│   ├── lib-aws.sh                     # Shared AWS account, EC2 tag discovery, and SSM helpers
 │   ├── deploy-preview.sh              # Dispatches SSM command to deploy PR via Helm
 │   ├── teardown-preview.sh            # Dispatches SSM command to teardown release & namespace
 │   └── cleanup-stale-previews.sh      # Scans and deletes abandoned PR namespaces (>24h)
 ├── terraform/
 │   ├── versions.tf                    # AWS Provider & optional S3 backend configuration
 │   ├── variables.tf                   # Input variables with sensible defaults
+│   ├── ec2.tf                         # EC2 host, Elastic IP, SG, IAM profile, and K3s user_data
 │   ├── iam_oidc.tf                    # GitHub OIDC provider, IAM role, and least-privilege policy
 │   ├── ecr.tf                         # Private ECR repository with automated lifecycle purge
-│   ├── outputs.tf                     # Outputs for role ARN, registry URL, and instance ID
+│   ├── outputs.tf                     # Outputs for role ARN, registry URL, instance ID, and host suffix
 │   └── terraform.tfvars.example       # Example variable overrides
 ├── Dockerfile                         # Container build definition for preview application
 └── README.md                          # Platform documentation
@@ -141,55 +143,56 @@ The platform uses a single-node **K3s** cluster on an AWS EC2 instance. All depl
 
 ---
 
-## Infrastructure Reference
+## Architecture Decisions & Trade-Offs
 
-* **AWS Account ID**: `357919579947`
-* **AWS Region**: `ap-south-1`
-* **EC2 Instance**: `i-005c9b6a5f6851ad9` (`m7i-flex.large`)
-* **EC2 Public IPv4**: `13.127.119.179`
-* **Security Group**: `sg-0c242e10020e2f619`
-* **EC2 IAM Role**: `k3s-platform-ec2-role`
-* **ECR Repository**: `357919579947.dkr.ecr.ap-south-1.amazonaws.com/ephemeral-platform`
-* **Preview URL Pattern**: `http://pr-<PR_NUMBER>.13.127.119.179.nip.io`
+* **K3s on EC2 vs. Amazon EKS**: Chosen deliberately as a cost-optimized IDP MVP—single-node K3s eliminates the ~$73/mo EKS control plane, ~$16/mo ALB, and ~$32/mo NAT Gateway while still running standard Kubernetes + Helm (`myapp-chart/`). Because preview environments are disposable and stateless, a single EC2 host is acceptable here and fully reproducible via `terraform apply` if terminated. Migrating to EKS for Multi-AZ HA only requires pointing the Helm deployment step at an EKS cluster.
+* **AWS SSM vs. SSH / Public KubeAPI**: Keeps ports `22` and `6443` closed to the internet and scopes `ssm:SendCommand` in IAM directly to the Terraform-managed EC2 instance.
+* **`nip.io` Wildcard DNS vs. Route 53 + TLS**: `nip.io` resolves `pr-<PR>.<EC2_IP>.nip.io` directly to `<EC2_IP>` with zero domain/Route 53 cost for HTTP previews. For production HTTPS with custom domains, swap `INGRESS_HOST_SUFFIX` to a Route 53 wildcard zone (`*.preview.example.com`) + cert-manager.
+* **Zero Hardcoded IDs**: Account ID, ECR registry URL, EC2 instance ID, and public IP are dynamically resolved via AWS STS, ECR login outputs, and EC2 tag discovery (`Role=ephemeral-preview-host`).
 
 ---
 
 ## Setup & Deployment Guide
 
-### 1. Provision IAM & OIDC via Terraform
+### 1. Provision Infrastructure via Terraform
 
-Navigate to `terraform/` and apply the configuration to establish the GitHub OIDC provider and the deployment IAM role:
+Navigate to `terraform/`, optionally copy `terraform.tfvars.example` to `terraform.tfvars`, and apply the configuration to provision the GitHub OIDC provider, IAM role, private ECR repository, Security Group, Elastic IP, and K3s-bootstrapped EC2 host:
 
 ```bash
 cd terraform
 terraform init
-terraform apply -auto-approve
+terraform apply
 ```
 
 Key outputs:
-* `github_actions_role_arn`: `arn:aws:iam::357919579947:role/github-actions-preview-deployer`
-* `ecr_repository_url`: `357919579947.dkr.ecr.ap-south-1.amazonaws.com/ephemeral-platform`
+* `github_actions_role_arn`: IAM role ARN for GitHub Actions OIDC
+* `ecr_repository_url`: Private ECR repository URL
+* `ec2_instance_id`: ID of the K3s EC2 host
+* `preview_host_suffix`: Wildcard `<EC2_PUBLIC_IP>.nip.io` host suffix
 
 ### 2. Configure GitHub Repository Settings
 
-In your GitHub repository (`Settings` -> `Secrets and variables` -> `Actions` -> `Variables` tab), configure the following repository variable:
+In your GitHub repository (`Settings` -> `Secrets and variables` -> `Actions` -> `Variables` tab), configure:
 
-| Variable Name | Value | Description |
+| Variable Name | Required | Description |
 |---|---|---|
-| `AWS_ROLE_ARN` | `arn:aws:iam::357919579947:role/github-actions-preview-deployer` | The IAM role assumed by GitHub Actions via OIDC |
+| `AWS_ROLE_ARN` | Yes | Output `github_actions_role_arn` from Terraform |
+| `AWS_REGION` | No (default `ap-south-1`) | Target AWS region |
+| `AWS_HOST_ROLE_TAG` | No (default `ephemeral-preview-host`) | EC2 `Role` tag used for dynamic instance discovery |
+| `AWS_INSTANCE_ID` | No | Optional explicit EC2 instance ID override |
+| `INGRESS_HOST_SUFFIX` | No | Optional custom domain override (defaults to `<EC2_PUBLIC_IP>.nip.io`) |
 
-*(No static AWS secrets are needed).*
+*(No static AWS access keys are needed).*
 
-### 3. Verify Security Group Rules
+### 3. Security Group Posture (Managed by `terraform/ec2.tf`)
 
-Ensure the EC2 security group (`sg-0c242e10020e2f619`) has the following configuration:
 * **Inbound Rules**:
   * TCP Port `80` from `0.0.0.0/0` (HTTP Ingress for Traefik)
   * TCP Port `443` from `0.0.0.0/0` (Optional HTTPS)
   * TCP Port `6443`: **CLOSED** (Never expose Kubernetes API)
   * TCP Port `22`: **CLOSED** (No SSH required)
 * **Outbound Rules**:
-  * All traffic to `0.0.0.0/0` (For SSM, ECR, and apt package downloads)
+  * All traffic to `0.0.0.0/0` (For SSM, ECR, and package downloads)
 
 ---
 
@@ -205,7 +208,7 @@ The repository includes a Python-based developer CLI located at `bin/platformctl
 
 # Get preview URL for a PR
 ./bin/platformctl url 42
-# Output: http://pr-42.13.127.119.179.nip.io
+# Output: http://pr-42.<EC2_PUBLIC_IP>.nip.io
 
 # Inspect status of all active preview environments
 ./bin/platformctl status
@@ -241,7 +244,7 @@ The repository includes a Python-based developer CLI located at `bin/platformctl
    - Refreshes a short-lived `ecr-secret` in the PR's namespace.
    - Runs `helm upgrade --install pr-<PR_NUM> ...`.
    - Verifies deployment rollout.
-6. Posts an active status comment on the PR containing the live URL (`http://pr-<PR_NUM>.13.127.119.179.nip.io`).
+6. Posts an active status comment on the PR containing the live URL (`http://pr-<PR_NUM>.<EC2_PUBLIC_IP>.nip.io`).
 7. **Failure Handling**: If any deployment step fails, a failure notification is posted to the PR directing developers to the workflow run logs.
 
 ### When a Pull Request is Closed:
@@ -283,6 +286,6 @@ To test the entire workflow end-to-end:
 3. Verify that the GitHub Actions workflow triggers, builds the image, dispatches the SSM command, and comments the preview URL on the PR.
 4. Open the preview URL in your browser:
    ```
-   http://pr-<PR_NUMBER>.13.127.119.179.nip.io
+   http://pr-<PR_NUMBER>.<EC2_PUBLIC_IP>.nip.io
    ```
 5. Close the Pull Request on GitHub and confirm that the teardown job uninstalls the Helm release and deletes the namespace.

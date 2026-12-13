@@ -14,6 +14,21 @@ output "ecr_repository_url" {
 }
 
 output "ec2_instance_id" {
-  description = "ID of the target EC2 instance running K3s"
-  value       = var.existing_instance_id
+  description = "ID of the Terraform-managed EC2 instance running K3s"
+  value       = aws_instance.k3s_host.id
+}
+
+output "ec2_public_ip" {
+  description = "Public IPv4 address of the K3s host"
+  value       = var.enable_eip ? aws_eip.k3s_host[0].public_ip : aws_instance.k3s_host.public_ip
+}
+
+output "preview_host_suffix" {
+  description = "Default wildcard nip.io host suffix for preview environments"
+  value       = "${var.enable_eip ? aws_eip.k3s_host[0].public_ip : aws_instance.k3s_host.public_ip}.nip.io"
+}
+
+output "host_role_tag" {
+  description = "EC2 Role tag value used for dynamic host discovery"
+  value       = var.host_role_tag
 }

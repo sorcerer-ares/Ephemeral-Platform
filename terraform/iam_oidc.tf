@@ -2,8 +2,8 @@ data "aws_caller_identity" "current" {}
 
 # GitHub OIDC Identity Provider
 resource "aws_iam_openid_connect_provider" "github" {
-  url             = "https://token.actions.githubusercontent.com"
-  client_id_list  = ["sts.amazonaws.com"]
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
   thumbprint_list = [
     "6938fd4d98bab03faadb97b34396831e3780aea1",
     "1c58a3a9d5f04fedb1e3dd614b4978f6a30f421f"
@@ -75,7 +75,7 @@ resource "aws_iam_policy" "github_actions_permissions" {
         ]
         Resource = [
           "arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript",
-          "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/${var.existing_instance_id}"
+          aws_instance.k3s_host.arn
         ]
       },
       {

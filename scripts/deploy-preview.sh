@@ -5,6 +5,10 @@ set -euo pipefail
 # Deploy Ephemeral Preview Environment (AWS Cloud or Local Floci/K3d)
 # ==============================================================================
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib-aws.sh
+source "${SCRIPT_DIR}/lib-aws.sh"
+
 MODE="${DEPLOY_MODE:-cloud}"
 
 # Check for --local or --floci flag
@@ -17,9 +21,9 @@ fi
 
 PR_NUMBER="${1:-}"
 IMAGE_TAG="${2:-latest}"
-INSTANCE_ID="${3:-${AWS_INSTANCE_ID:-i-005c9b6a5f6851ad9}}"
+EXPLICIT_INSTANCE_ID="${3:-}"
 REGION="${4:-${AWS_REGION:-ap-south-1}}"
-HOST_SUFFIX="${5:-${INGRESS_HOST_SUFFIX:-}}"
+EXPLICIT_HOST_SUFFIX="${5:-}"
 CHART_DIR="${6:-myapp-chart}"
 
 # Validate inputs
@@ -43,7 +47,7 @@ fi
 # ==============================================================================
 if [ "${MODE}" = "local" ]; then
   DEFAULT_LOCAL_HOST="172.17.0.1.nip.io"
-  HOST_SUFFIX="${HOST_SUFFIX:-${DEFAULT_LOCAL_HOST}}"
+  HOST_SUFFIX="${EXPLICIT_HOST_SUFFIX:-${INGRESS_HOST_SUFFIX:-${DEFAULT_LOCAL_HOST}}}"
   NAMESPACE="pr-${PR_NUMBER}"
   RELEASE_NAME="pr-${PR_NUMBER}"
   LOCAL_IMAGE="ephemeral-platform:${IMAGE_TAG}"
@@ -55,21 +59,17 @@ if [ "${MODE}" = "local" ]; then
   echo "Host Suffix:      ${HOST_SUFFIX}"
   echo "============================================================"
 
-  # 1. Build Docker image locally if needed
   echo "=== [Local] Building Docker image ${LOCAL_IMAGE} ==="
   docker build -t "${LOCAL_IMAGE}" .
 
-  # 2. Import image directly into local k3d cluster
-  if which k3d >/dev/null 2>&1 && k3d cluster list | grep -q "platform"; then
+  if command -v k3d >/dev/null 2>&1 && k3d cluster list | grep -q "platform"; then
     echo "=== [Local] Importing image into k3d cluster 'platform' ==="
     k3d image import "${LOCAL_IMAGE}" -c platform
   fi
 
-  # 3. Create or ensure namespace exists
   echo "=== [Local] Ensuring namespace ${NAMESPACE} exists ==="
   kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
 
-  # 4. Deploy Helm chart
   echo "=== [Local] Running helm upgrade --install ==="
   helm upgrade --install "${RELEASE_NAME}" "${CHART_DIR}" \
     --namespace "${NAMESPACE}" \
@@ -81,7 +81,6 @@ if [ "${MODE}" = "local" ]; then
     --wait \
     --timeout=2m0s
 
-  # 5. Verify rollout
   echo "=== [Local] Verifying Deployment Rollout ==="
   kubectl rollout status deployment/"${RELEASE_NAME}-myapp-chart" -n "${NAMESPACE}" --timeout=60s
 
@@ -89,7 +88,7 @@ if [ "${MODE}" = "local" ]; then
   kubectl get ingress -n "${NAMESPACE}"
 
   echo "============================================================"
-  echo "✅ Local ephemeral preview environment deployed for PR #${PR_NUMBER}!"
+  echo "Local ephemeral preview environment deployed for PR #${PR_NUMBER}!"
   echo "Preview URL: http://pr-${PR_NUMBER}.${HOST_SUFFIX}"
   echo "============================================================"
   exit 0
@@ -98,19 +97,28 @@ fi
 # ==============================================================================
 # AWS CLOUD MODE (Production AWS SSM & ECR Deployment)
 # ==============================================================================
-HOST_SUFFIX="${HOST_SUFFIX:-13.127.119.179.nip.io}"
+INSTANCE_ID=$(resolve_ec2_instance_id "${REGION}" "${EXPLICIT_INSTANCE_ID}")
+HOST_SUFFIX=$(resolve_host_suffix "${REGION}" "${INSTANCE_ID}" "${EXPLICIT_HOST_SUFFIX}")
+
+if [ -n "${ECR_REGISTRY:-}" ]; then
+  RESOLVED_ECR_REGISTRY="${ECR_REGISTRY}"
+else
+  ACCOUNT_ID=$(resolve_aws_account_id)
+  RESOLVED_ECR_REGISTRY="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com"
+fi
+RESOLVED_ECR_REPOSITORY="${ECR_REPOSITORY:-ephemeral-platform}"
 
 echo "============================================================"
 echo "Initiating AWS CLOUD Ephemeral Deployment for PR #${PR_NUMBER}"
 echo "Target Instance:  ${INSTANCE_ID} (${REGION})"
 echo "Image Tag:        ${IMAGE_TAG}"
+echo "ECR Registry:     ${RESOLVED_ECR_REGISTRY}/${RESOLVED_ECR_REPOSITORY}"
 echo "Host Suffix:      ${HOST_SUFFIX}"
 echo "============================================================"
 
 # Package chart into base64 payload to ensure EC2 gets exact repo state
 CHART_PAYLOAD=$(tar -czf - -C "$(dirname "${CHART_DIR}")" "$(basename "${CHART_DIR}")" | base64 -w 0)
 
-# Construct remote execution script
 REMOTE_SCRIPT=$(cat << 'EOF'
 set -euo pipefail
 
@@ -119,9 +127,9 @@ IMAGE_TAG="__IMAGE_TAG__"
 REGION="__REGION__"
 HOST_SUFFIX="__HOST_SUFFIX__"
 ECR_REGISTRY="__ECR_REGISTRY__"
+ECR_REPOSITORY="__ECR_REPOSITORY__"
 CHART_PAYLOAD="__CHART_PAYLOAD__"
 
-# Extra validation inside remote environment
 if ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || ! [[ "${IMAGE_TAG}" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
   echo "Security validation failed for PR number or image tag." >&2
   exit 1
@@ -130,14 +138,12 @@ fi
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 NAMESPACE="pr-${PR_NUMBER}"
 RELEASE_NAME="pr-${PR_NUMBER}"
-ECR_REPO="${ECR_REGISTRY}/ephemeral-platform"
+ECR_REPO="${ECR_REGISTRY}/${ECR_REPOSITORY}"
 
 echo "=== [SSM] Deploying PR #${PR_NUMBER} in namespace ${NAMESPACE} ==="
 
-# 1. Create or ensure namespace exists
 kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
 
-# 2. Refresh ECR imagePullSecret in the namespace
 echo "=== [SSM] Refreshing ECR secret ==="
 ECR_PASSWORD=$(aws ecr get-login-password --region "${REGION}")
 kubectl create secret docker-registry ecr-secret \
@@ -147,12 +153,10 @@ kubectl create secret docker-registry ecr-secret \
   --docker-password="${ECR_PASSWORD}" \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# 3. Unpack chart
 DEPLOY_DIR=$(mktemp -d /tmp/platform-deploy-XXXXXX)
 trap 'rm -rf "${DEPLOY_DIR}"' EXIT
 echo "${CHART_PAYLOAD}" | base64 -d | tar -xzf - -C "${DEPLOY_DIR}"
 
-# 4. Helm upgrade --install
 echo "=== [SSM] Running helm upgrade --install ==="
 helm upgrade --install "${RELEASE_NAME}" "${DEPLOY_DIR}/myapp-chart" \
   --namespace "${NAMESPACE}" \
@@ -163,7 +167,6 @@ helm upgrade --install "${RELEASE_NAME}" "${DEPLOY_DIR}/myapp-chart" \
   --wait \
   --timeout=2m0s
 
-# 5. Verify rollout
 echo "=== [SSM] Verifying Deployment Rollout ==="
 kubectl rollout status deployment/"${RELEASE_NAME}-myapp-chart" -n "${NAMESPACE}" --timeout=60s
 
@@ -174,87 +177,16 @@ echo "=== [SSM] Deployment Complete ==="
 EOF
 )
 
-# Substitute placeholders safely
-ECR_REGISTRY="357919579947.dkr.ecr.${REGION}.amazonaws.com"
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__PR_NUMBER__/${PR_NUMBER}}"
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__IMAGE_TAG__/${IMAGE_TAG}}"
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__REGION__/${REGION}}"
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__HOST_SUFFIX__/${HOST_SUFFIX}}"
-REMOTE_SCRIPT="${REMOTE_SCRIPT//__ECR_REGISTRY__/${ECR_REGISTRY}}"
+REMOTE_SCRIPT="${REMOTE_SCRIPT//__ECR_REGISTRY__/${RESOLVED_ECR_REGISTRY}}"
+REMOTE_SCRIPT="${REMOTE_SCRIPT//__ECR_REPOSITORY__/${RESOLVED_ECR_REPOSITORY}}"
 REMOTE_SCRIPT="${REMOTE_SCRIPT//__CHART_PAYLOAD__/${CHART_PAYLOAD}}"
 
-REMOTE_B64=$(echo "${REMOTE_SCRIPT}" | base64 -w 0)
-SHELL_EXEC="echo \"${REMOTE_B64}\" | base64 -d | bash"
-
-PARAMETERS_JSON=$(python3 -c '
-import json, sys
-print(json.dumps({"commands": [sys.argv[1]]}))
-' "${SHELL_EXEC}")
-
 echo "Sending deployment command to SSM..."
+dispatch_and_wait_ssm "${INSTANCE_ID}" "${REGION}" "Deploy preview for PR #${PR_NUMBER}" "${REMOTE_SCRIPT}" 40 3
 
-COMMAND_ID=$(aws ssm send-command \
-  --instance-ids "${INSTANCE_ID}" \
-  --document-name "AWS-RunShellScript" \
-  --parameters "${PARAMETERS_JSON}" \
-  --comment "Deploy preview for PR #${PR_NUMBER}" \
-  --region "${REGION}" \
-  --query "Command.CommandId" \
-  --output text)
-
-echo "SSM Command dispatched: ${COMMAND_ID}"
-echo "Polling execution status..."
-
-MAX_ATTEMPTS=40
-INTERVAL=3
-STATUS="Pending"
-
-for ((i=1; i<=MAX_ATTEMPTS; i++)); do
-  sleep "${INTERVAL}"
-  
-  INVOCATION_RAW=$(aws ssm get-command-invocation \
-    --command-id "${COMMAND_ID}" \
-    --instance-id "${INSTANCE_ID}" \
-    --region "${REGION}" \
-    --output json 2>/dev/null || echo "{}")
-  
-  PARSED=$(python3 -c '
-import json, sys
-try:
-    data = json.loads(sys.argv[1])
-    status = data.get("Status", "Pending")
-    code = data.get("ResponseCode", -1)
-    stdout = data.get("StandardOutputContent", "")
-    stderr = data.get("StandardErrorContent", "")
-    print(f"{status}\t{code}")
-    if status in ["Success", "Failed", "Cancelled", "TimedOut"]:
-        print("---STDOUT---")
-        print(stdout)
-        print("---STDERR---")
-        print(stderr)
-except Exception as e:
-    print(f"Error\t-1")
-' "${INVOCATION_RAW}")
-  
-  STATUS=$(echo "${PARSED}" | head -n 1 | cut -f 1)
-  RESPONSE_CODE=$(echo "${PARSED}" | head -n 1 | cut -f 2)
-  
-  if [ "${STATUS}" = "Success" ] || [ "${STATUS}" = "Failed" ] || [ "${STATUS}" = "Cancelled" ] || [ "${STATUS}" = "TimedOut" ]; then
-    echo "Command finished with status: ${STATUS}"
-    echo "${PARSED}" | tail -n +2
-    
-    if [ "${STATUS}" = "Success" ] && [ "${RESPONSE_CODE}" -eq 0 ]; then
-      echo "✅ Ephemeral preview environment deployed successfully for PR #${PR_NUMBER}!"
-      echo "Preview URL: http://pr-${PR_NUMBER}.${HOST_SUFFIX}"
-      exit 0
-    else
-      echo "❌ Deployment failed on remote host with response code ${RESPONSE_CODE}." >&2
-      exit 1
-    fi
-  fi
-  
-  echo "Attempt ${i}/${MAX_ATTEMPTS}: Status is ${STATUS}..."
-done
-
-echo "❌ Timeout waiting for SSM command ${COMMAND_ID} to complete." >&2
-exit 1
+echo "Ephemeral preview environment deployed successfully for PR #${PR_NUMBER}!"
+echo "Preview URL: http://pr-${PR_NUMBER}.${HOST_SUFFIX}"

@@ -18,7 +18,7 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const body = `### ⚠️ Ephemeral Preview Skipped\n\n` +
+            const body = `### Ephemeral Preview Skipped\n\n` +
                          `Preview environments cannot be deployed from fork pull requests due to AWS security boundaries.`;
             github.rest.issues.createComment({
               issue_number: context.issue.number,
@@ -31,15 +31,20 @@ jobs:
     if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     env:
-      AWS_REGION: ap-south-1
-      AWS_INSTANCE_ID: i-005c9b6a5f6851ad9
-      ECR_REGISTRY: 357919579947.dkr.ecr.ap-south-1.amazonaws.com
-      ECR_REPOSITORY: ephemeral-platform
-      INGRESS_HOST_SUFFIX: 13.127.119.179.nip.io
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      AWS_HOST_ROLE_TAG: ${{ vars.AWS_HOST_ROLE_TAG || 'ephemeral-preview-host' }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'ephemeral-platform' }}
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Validate Required Configuration
+        run: |
+          if [ -z "${{ vars.AWS_ROLE_ARN }}" ]; then
+            echo "Error: Repository variable AWS_ROLE_ARN is required. Run 'terraform output github_actions_role_arn' and set it in GitHub Actions Variables." >&2
+            exit 1
+          fi
 
       - name: Validate Inputs and Set PR Metadata
         id: metadata
@@ -57,14 +62,13 @@ jobs:
             exit 1
           fi
 
-          echo "PR_NUMBER=${PR_NUM}" >> $GITHUB_ENV
-          echo "IMAGE_TAG=${IMAGE_TAG}" >> $GITHUB_ENV
-          echo "Preview target: pr-${PR_NUM}.${INGRESS_HOST_SUFFIX}"
+          echo "PR_NUMBER=${PR_NUM}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
 
       - name: Configure AWS Credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN || 'arn:aws:iam::357919579947:role/github-actions-preview-deployer' }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
@@ -72,9 +76,19 @@ jobs:
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      - name: Resolve Target EC2 Host & Ingress URL
+        run: |
+          source ./scripts/lib-aws.sh
+          INSTANCE_ID=$(resolve_ec2_instance_id "${AWS_REGION}" "${{ vars.AWS_INSTANCE_ID }}")
+          HOST_SUFFIX=$(resolve_host_suffix "${AWS_REGION}" "${INSTANCE_ID}" "${{ vars.INGRESS_HOST_SUFFIX }}")
+          echo "AWS_INSTANCE_ID=${INSTANCE_ID}" >> "$GITHUB_ENV"
+          echo "INGRESS_HOST_SUFFIX=${HOST_SUFFIX}" >> "$GITHUB_ENV"
+          echo "ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}" >> "$GITHUB_ENV"
+          echo "Preview target: http://pr-${PR_NUMBER}.${HOST_SUFFIX} (instance ${INSTANCE_ID})"
+
       - name: Build and Push Docker Image to ECR
         run: |
-          IMAGE_URI="${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}"
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
           echo "Building container: ${IMAGE_URI}"
           docker build -t "${IMAGE_URI}" .
           echo "Pushing container to ECR..."
@@ -84,11 +98,11 @@ jobs:
         id: deploy_ssm
         run: |
           ./scripts/deploy-preview.sh \
-            "${{ env.PR_NUMBER }}" \
-            "${{ env.IMAGE_TAG }}" \
-            "${{ env.AWS_INSTANCE_ID }}" \
-            "${{ env.AWS_REGION }}" \
-            "${{ env.INGRESS_HOST_SUFFIX }}"
+            "${PR_NUMBER}" \
+            "${IMAGE_TAG}" \
+            "${AWS_INSTANCE_ID}" \
+            "${AWS_REGION}" \
+            "${INGRESS_HOST_SUFFIX}"
 
       - name: Comment Preview URL on PR (Success)
         if: success()
@@ -99,16 +113,16 @@ jobs:
             const hostSuffix = process.env.INGRESS_HOST_SUFFIX;
             const imageTag = process.env.IMAGE_TAG;
             const previewUrl = `http://pr-${prNumber}.${hostSuffix}`;
-            const body = `### 🚀 Ephemeral Preview Environment Deployed!\n\n` +
+            const body = `### Ephemeral Preview Environment Deployed\n\n` +
                          `| Attribute | Details |\n` +
                          `|---|---|\n` +
                          `| **PR Number** | \`#${prNumber}\` |\n` +
                          `| **Namespace** | \`pr-${prNumber}\` |\n` +
                          `| **Image Tag** | \`${imageTag}\` |\n` +
-                         `| **Status** | Active ✅ |\n` +
+                         `| **Status** | Active |\n` +
                          `| **Preview URL** | [${previewUrl}](${previewUrl}) |\n\n` +
                          `*This environment will be automatically destroyed when this PR is closed.*`;
-            
+
             github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
@@ -123,10 +137,10 @@ jobs:
           script: |
             const prNumber = process.env.PR_NUMBER;
             const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const body = `### ❌ Ephemeral Preview Environment Deployment Failed\n\n` +
+            const body = `### Ephemeral Preview Environment Deployment Failed\n\n` +
                          `The preview deployment for PR #${prNumber} failed.\n\n` +
                          `Please review the [Workflow Run Logs](${runUrl}) for error details.`;
-            
+
             github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,
@@ -138,12 +152,19 @@ jobs:
     if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     env:
-      AWS_REGION: ap-south-1
-      AWS_INSTANCE_ID: i-005c9b6a5f6851ad9
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      AWS_HOST_ROLE_TAG: ${{ vars.AWS_HOST_ROLE_TAG || 'ephemeral-preview-host' }}
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Validate Required Configuration
+        run: |
+          if [ -z "${{ vars.AWS_ROLE_ARN }}" ]; then
+            echo "Error: Repository variable AWS_ROLE_ARN is required." >&2
+            exit 1
+          fi
 
       - name: Validate Inputs and Set PR Metadata
         id: metadata
@@ -153,21 +174,21 @@ jobs:
             echo "Error: Invalid PR number '${PR_NUM}'." >&2
             exit 1
           fi
-          echo "PR_NUMBER=${PR_NUM}" >> $GITHUB_ENV
+          echo "PR_NUMBER=${PR_NUM}" >> "$GITHUB_ENV"
 
       - name: Configure AWS Credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN || 'arn:aws:iam::357919579947:role/github-actions-preview-deployer' }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
       - name: Teardown Ephemeral Environment via SSM
         run: |
           ./scripts/teardown-preview.sh \
-            "${{ env.PR_NUMBER }}" \
-            "${{ env.AWS_INSTANCE_ID }}" \
-            "${{ env.AWS_REGION }}"
+            "${PR_NUMBER}" \
+            "${{ vars.AWS_INSTANCE_ID }}" \
+            "${AWS_REGION}"
 
       - name: Comment Teardown Status on PR
         if: always()
@@ -175,9 +196,9 @@ jobs:
         with:
           script: |
             const prNumber = process.env.PR_NUMBER;
-            const body = `### 🧹 Ephemeral Environment Destroyed\n\n` +
+            const body = `### Ephemeral Environment Destroyed\n\n` +
                          `The preview environment \`pr-${prNumber}\` and namespace \`pr-${prNumber}\` have been completely torn down. Resources freed.`;
-            
+
             github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,

@@ -18,21 +18,28 @@ jobs:
   cleanup-stale:
     runs-on: ubuntu-latest
     env:
-      AWS_REGION: ap-south-1
-      AWS_INSTANCE_ID: i-005c9b6a5f6851ad9
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      AWS_HOST_ROLE_TAG: ${{ vars.AWS_HOST_ROLE_TAG || 'ephemeral-preview-host' }}
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Validate Required Configuration
+        run: |
+          if [ -z "${{ vars.AWS_ROLE_ARN }}" ]; then
+            echo "Error: Repository variable AWS_ROLE_ARN is required." >&2
+            exit 1
+          fi
+
       - name: Configure AWS Credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN || 'arn:aws:iam::357919579947:role/github-actions-preview-deployer' }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
 
       - name: Prune Stale Namespaces via SSM
         run: |
           MAX_HOURS="${{ github.event.inputs.max_hours || '24' }}"
-          ./scripts/cleanup-stale-previews.sh "${MAX_HOURS}" "${AWS_INSTANCE_ID}" "${AWS_REGION}"
+          ./scripts/cleanup-stale-previews.sh "${MAX_HOURS}" "${{ vars.AWS_INSTANCE_ID }}" "${AWS_REGION}"
