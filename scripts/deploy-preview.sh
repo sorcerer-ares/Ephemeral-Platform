@@ -2,22 +2,12 @@
 set -euo pipefail
 
 # ==============================================================================
-# Deploy Ephemeral Preview Environment (AWS Cloud or Local Floci/K3d)
+# Deploy Ephemeral Preview Environment to AWS EC2 (K3s + Helm) via AWS SSM
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib-aws.sh
 source "${SCRIPT_DIR}/lib-aws.sh"
-
-MODE="${DEPLOY_MODE:-cloud}"
-
-# Check for --local or --floci flag
-if [ "${1:-}" = "--local" ] || [ "${1:-}" = "--floci" ]; then
-  MODE="local"
-  shift
-elif [ "${FLOCI:-false}" = "true" ] || [ "${LOCAL:-false}" = "true" ]; then
-  MODE="local"
-fi
 
 PR_NUMBER="${1:-}"
 IMAGE_TAG="${2:-latest}"
@@ -42,61 +32,6 @@ if [ ! -d "${CHART_DIR}" ]; then
   exit 1
 fi
 
-# ==============================================================================
-# LOCAL / FLOCI MODE (Zero-Cost Local Emulation)
-# ==============================================================================
-if [ "${MODE}" = "local" ]; then
-  DEFAULT_LOCAL_HOST="172.17.0.1.nip.io"
-  HOST_SUFFIX="${EXPLICIT_HOST_SUFFIX:-${INGRESS_HOST_SUFFIX:-${DEFAULT_LOCAL_HOST}}}"
-  NAMESPACE="pr-${PR_NUMBER}"
-  RELEASE_NAME="pr-${PR_NUMBER}"
-  LOCAL_IMAGE="ephemeral-platform:${IMAGE_TAG}"
-
-  echo "============================================================"
-  echo "Initiating LOCAL / FLOCI Ephemeral Deployment for PR #${PR_NUMBER}"
-  echo "Target Cluster:   k3d-platform (Local K3s)"
-  echo "Image Tag:        ${IMAGE_TAG}"
-  echo "Host Suffix:      ${HOST_SUFFIX}"
-  echo "============================================================"
-
-  echo "=== [Local] Building Docker image ${LOCAL_IMAGE} ==="
-  docker build -t "${LOCAL_IMAGE}" .
-
-  if command -v k3d >/dev/null 2>&1 && k3d cluster list | grep -q "platform"; then
-    echo "=== [Local] Importing image into k3d cluster 'platform' ==="
-    k3d image import "${LOCAL_IMAGE}" -c platform
-  fi
-
-  echo "=== [Local] Ensuring namespace ${NAMESPACE} exists ==="
-  kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
-
-  echo "=== [Local] Running helm upgrade --install ==="
-  helm upgrade --install "${RELEASE_NAME}" "${CHART_DIR}" \
-    --namespace "${NAMESPACE}" \
-    --set prNumber="${PR_NUMBER}" \
-    --set image.repository="ephemeral-platform" \
-    --set image.tag="${IMAGE_TAG}" \
-    --set image.pullPolicy="Never" \
-    --set ingress.hostSuffix="${HOST_SUFFIX}" \
-    --wait \
-    --timeout=2m0s
-
-  echo "=== [Local] Verifying Deployment Rollout ==="
-  kubectl rollout status deployment/"${RELEASE_NAME}-myapp-chart" -n "${NAMESPACE}" --timeout=60s
-
-  echo "=== [Local] Active Ingress Route ==="
-  kubectl get ingress -n "${NAMESPACE}"
-
-  echo "============================================================"
-  echo "Local ephemeral preview environment deployed for PR #${PR_NUMBER}!"
-  echo "Preview URL: http://pr-${PR_NUMBER}.${HOST_SUFFIX}"
-  echo "============================================================"
-  exit 0
-fi
-
-# ==============================================================================
-# AWS CLOUD MODE (Production AWS SSM & ECR Deployment)
-# ==============================================================================
 INSTANCE_ID=$(resolve_ec2_instance_id "${REGION}" "${EXPLICIT_INSTANCE_ID}")
 HOST_SUFFIX=$(resolve_host_suffix "${REGION}" "${INSTANCE_ID}" "${EXPLICIT_HOST_SUFFIX}")
 
@@ -109,7 +44,7 @@ fi
 RESOLVED_ECR_REPOSITORY="${ECR_REPOSITORY:-ephemeral-platform}"
 
 echo "============================================================"
-echo "Initiating AWS CLOUD Ephemeral Deployment for PR #${PR_NUMBER}"
+echo "Initiating AWS Ephemeral Deployment for PR #${PR_NUMBER}"
 echo "Target Instance:  ${INSTANCE_ID} (${REGION})"
 echo "Image Tag:        ${IMAGE_TAG}"
 echo "ECR Registry:     ${RESOLVED_ECR_REGISTRY}/${RESOLVED_ECR_REPOSITORY}"

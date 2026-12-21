@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """
-platformctl - Developer Self-Service CLI for Ephemeral Preview Environments
-Supports both:
-  1. AWS Cloud Mode (via AWS SSM and dynamic EC2 tag discovery)
-  2. Local / Floci Mode (via local k3d/K3s and Floci emulator)
+platformctl - Developer Self-Service CLI for AWS Ephemeral Preview Environments
+Operates over AWS Systems Manager (SSM) with dynamic EC2 tag discovery.
 """
 
 import argparse
@@ -17,7 +15,6 @@ import time
 
 DEFAULT_REGION = os.getenv("AWS_REGION", "ap-south-1")
 DEFAULT_ROLE_TAG = os.getenv("AWS_HOST_ROLE_TAG", "ephemeral-preview-host")
-DEFAULT_LOCAL_HOST = "172.17.0.1.nip.io"
 
 
 def validate_pr_number(pr_number: str) -> None:
@@ -30,15 +27,6 @@ def validate_image_tag(tag: str) -> None:
     if not re.match(r"^[a-zA-Z0-9_.-]+$", tag):
         print(f"Error: Image tag contains invalid characters. Got: '{tag}'", file=sys.stderr)
         sys.exit(1)
-
-
-def is_local_mode(args) -> bool:
-    return (
-        getattr(args, "local", False)
-        or getattr(args, "floci", False)
-        or os.getenv("FLOCI", "").lower() == "true"
-        or os.getenv("LOCAL", "").lower() == "true"
-    )
 
 
 def resolve_instance_id(args, region: str) -> str:
@@ -148,32 +136,20 @@ def run_ssm_command(commands: list, instance_id: str, region: str, comment: str 
 
 
 def cmd_status(args):
-    if is_local_mode(args):
-        print("=== [Mode: Local / Floci] Checking Local K3s Status ===")
-        if args.pr:
-            validate_pr_number(args.pr)
-            ns = f"pr-{args.pr}"
-            subprocess.run(["kubectl", "get", "namespace", ns], check=False)
-            subprocess.run(["kubectl", "get", "pods,services,ingress,resourcequota", "-n", ns])
-        else:
-            print("Listing all active preview ingress routes:")
-            subprocess.run(["kubectl", "get", "ingress", "-A"])
-        return
-
     region = args.region or DEFAULT_REGION
     instance_id = resolve_instance_id(args, region)
 
     if args.pr:
         validate_pr_number(args.pr)
         ns = f"pr-{args.pr}"
-        print(f"=== [Mode: AWS Cloud] Checking Preview Status for PR #{args.pr} (Namespace: {ns}) ===")
+        print(f"=== Checking Preview Status for PR #{args.pr} (Namespace: {ns}) ===")
         commands = [
             "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
             f"kubectl get namespace {ns} || exit 0",
             f"kubectl get pods,services,ingress,resourcequota -n {ns}",
         ]
     else:
-        print("=== [Mode: AWS Cloud] Listing All Active Preview Environments ===")
+        print("=== Listing All Active Preview Environments ===")
         commands = [
             "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml",
             "kubectl get namespaces -l app.kubernetes.io/managed-by=Helm",
@@ -201,31 +177,18 @@ def cmd_deploy(args):
         print(f"Error: Deployment script not found at {deploy_script}", file=sys.stderr)
         sys.exit(1)
 
-    if is_local_mode(args):
-        host_suffix = args.host_suffix or os.getenv("INGRESS_HOST_SUFFIX") or DEFAULT_LOCAL_HOST
-        print(f"Deploying PR #{args.pr} locally with tag '{tag}'...")
-        subprocess.run([
-            deploy_script,
-            "--local",
-            str(args.pr),
-            tag,
-            "local",
-            "us-east-1",
-            host_suffix,
-        ], check=True)
-    else:
-        region = args.region or DEFAULT_REGION
-        instance_id = resolve_instance_id(args, region)
-        host_suffix = resolve_cloud_host_suffix(args, instance_id, region)
-        print(f"Deploying PR #{args.pr} to AWS Cloud ({instance_id}) with tag '{tag}'...")
-        subprocess.run([
-            deploy_script,
-            str(args.pr),
-            tag,
-            instance_id,
-            region,
-            host_suffix,
-        ], check=True)
+    region = args.region or DEFAULT_REGION
+    instance_id = resolve_instance_id(args, region)
+    host_suffix = resolve_cloud_host_suffix(args, instance_id, region)
+    print(f"Deploying PR #{args.pr} to AWS EC2 ({instance_id}) with tag '{tag}'...")
+    subprocess.run([
+        deploy_script,
+        str(args.pr),
+        tag,
+        instance_id,
+        region,
+        host_suffix,
+    ], check=True)
 
 
 def cmd_destroy(args):
@@ -237,25 +200,16 @@ def cmd_destroy(args):
         print(f"Error: Teardown script not found at {teardown_script}", file=sys.stderr)
         sys.exit(1)
 
-    if is_local_mode(args):
-        print(f"Tearing down local preview environment for PR #{args.pr}...")
-        subprocess.run([teardown_script, "--local", str(args.pr)], check=True)
-    else:
-        region = args.region or DEFAULT_REGION
-        instance_id = resolve_instance_id(args, region)
-        print(f"Tearing down cloud preview environment for PR #{args.pr} on {instance_id}...")
-        subprocess.run([teardown_script, str(args.pr), instance_id, region], check=True)
+    region = args.region or DEFAULT_REGION
+    instance_id = resolve_instance_id(args, region)
+    print(f"Tearing down preview environment for PR #{args.pr} on {instance_id}...")
+    subprocess.run([teardown_script, str(args.pr), instance_id, region], check=True)
 
 
 def cmd_logs(args):
     validate_pr_number(args.pr)
     ns = f"pr-{args.pr}"
     tail = args.tail or 50
-
-    if is_local_mode(args):
-        print(f"Fetching local logs for PR #{args.pr} (last {tail} lines)...")
-        subprocess.run(["kubectl", "logs", "-n", ns, "-l", "app.kubernetes.io/name=myapp-chart", f"--tail={tail}"])
-        return
 
     region = args.region or DEFAULT_REGION
     instance_id = resolve_instance_id(args, region)
@@ -265,7 +219,7 @@ def cmd_logs(args):
         f"kubectl logs -n {ns} -l app.kubernetes.io/name=myapp-chart --tail={tail}",
     ]
 
-    print(f"Fetching cloud logs for PR #{args.pr} (last {tail} lines)...")
+    print(f"Fetching logs for PR #{args.pr} (last {tail} lines)...")
     res = run_ssm_command(commands, instance_id, region, comment="platformctl logs")
     stdout = res.get("StandardOutputContent", "")
     stderr = res.get("StandardErrorContent", "")
@@ -277,34 +231,17 @@ def cmd_logs(args):
 
 def cmd_url(args):
     validate_pr_number(args.pr)
-    if is_local_mode(args):
-        host_suffix = args.host_suffix or os.getenv("INGRESS_HOST_SUFFIX") or DEFAULT_LOCAL_HOST
+    region = args.region or DEFAULT_REGION
+    if args.host_suffix or os.getenv("INGRESS_HOST_SUFFIX"):
+        host_suffix = args.host_suffix or os.getenv("INGRESS_HOST_SUFFIX")
     else:
-        region = args.region or DEFAULT_REGION
-        if args.host_suffix or os.getenv("INGRESS_HOST_SUFFIX"):
-            host_suffix = args.host_suffix or os.getenv("INGRESS_HOST_SUFFIX")
-        else:
-            instance_id = resolve_instance_id(args, region)
-            host_suffix = resolve_cloud_host_suffix(args, instance_id, region)
+        instance_id = resolve_instance_id(args, region)
+        host_suffix = resolve_cloud_host_suffix(args, instance_id, region)
     print(f"http://pr-{args.pr}.{host_suffix}")
 
 
 def cmd_cleanup(args):
     max_hours = args.max_hours or 24
-    if is_local_mode(args):
-        print(f"Scanning local cluster for preview namespaces older than {max_hours}h...")
-        proc = subprocess.run(
-            ["kubectl", "get", "namespaces", "-o", "jsonpath={.items[*].metadata.name}"],
-            capture_output=True, text=True,
-        )
-        namespaces = [ns for ns in proc.stdout.split() if re.match(r"^pr-[0-9]+$", ns)]
-        for ns in namespaces:
-            print(f"Cleaning up {ns}...")
-            subprocess.run(["helm", "uninstall", ns, "-n", ns], stderr=subprocess.DEVNULL)
-            subprocess.run(["kubectl", "delete", "namespace", ns, "--wait=false"], stderr=subprocess.DEVNULL)
-        print("Local cleanup complete.")
-        return
-
     region = args.region or DEFAULT_REGION
     instance_id = resolve_instance_id(args, region)
 
@@ -318,11 +255,9 @@ def cmd_cleanup(args):
 def main():
     parser = argparse.ArgumentParser(
         prog="platformctl",
-        description="Paved Road Platform CLI - Developer self-service for ephemeral environments",
+        description="Paved Road Platform CLI - Developer self-service for AWS ephemeral environments",
     )
-    parser.add_argument("--local", "--floci", dest="local", action="store_true",
-                        help="Target local Floci / k3d environment ($0 spend)")
-    parser.add_argument("--instance", help="EC2 Instance ID running K3s (Cloud mode; auto-discovered if omitted)", default=None)
+    parser.add_argument("--instance", help="EC2 Instance ID running K3s (auto-discovered if omitted)", default=None)
     parser.add_argument("--role-tag", help="EC2 Role tag for dynamic host discovery", default=None)
     parser.add_argument("--region", help="AWS Region", default=None)
     parser.add_argument("--host-suffix", help="Host suffix for nip.io or custom domain routing", default=None)

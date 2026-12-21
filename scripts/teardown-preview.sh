@@ -2,21 +2,12 @@
 set -euo pipefail
 
 # ==============================================================================
-# Teardown Ephemeral Preview Environment (AWS Cloud or Local Floci/K3d)
+# Teardown Ephemeral Preview Environment on AWS EC2 (K3s + Helm) via AWS SSM
 # ==============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib-aws.sh
 source "${SCRIPT_DIR}/lib-aws.sh"
-
-MODE="${DEPLOY_MODE:-cloud}"
-
-if [ "${1:-}" = "--local" ] || [ "${1:-}" = "--floci" ]; then
-  MODE="local"
-  shift
-elif [ "${FLOCI:-false}" = "true" ] || [ "${LOCAL:-false}" = "true" ]; then
-  MODE="local"
-fi
 
 PR_NUMBER="${1:-}"
 EXPLICIT_INSTANCE_ID="${2:-}"
@@ -27,35 +18,10 @@ if [ -z "${PR_NUMBER}" ] || ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-NAMESPACE="pr-${PR_NUMBER}"
-RELEASE_NAME="pr-${PR_NUMBER}"
-
-# ==============================================================================
-# LOCAL / FLOCI TEARDOWN
-# ==============================================================================
-if [ "${MODE}" = "local" ]; then
-  echo "============================================================"
-  echo "Initiating LOCAL Teardown for PR #${PR_NUMBER}"
-  echo "Target Namespace: ${NAMESPACE}"
-  echo "============================================================"
-
-  echo "=== [Local] Uninstalling Helm release ${RELEASE_NAME} ==="
-  helm uninstall "${RELEASE_NAME}" --namespace "${NAMESPACE}" 2>/dev/null || true
-
-  echo "=== [Local] Deleting namespace ${NAMESPACE} ==="
-  kubectl delete namespace "${NAMESPACE}" --wait=false 2>/dev/null || true
-
-  echo "Local ephemeral preview environment for PR #${PR_NUMBER} has been torn down."
-  exit 0
-fi
-
-# ==============================================================================
-# AWS CLOUD TEARDOWN
-# ==============================================================================
 INSTANCE_ID=$(resolve_ec2_instance_id "${REGION}" "${EXPLICIT_INSTANCE_ID}")
 
 echo "============================================================"
-echo "Initiating AWS CLOUD Teardown for PR #${PR_NUMBER}"
+echo "Initiating AWS Teardown for PR #${PR_NUMBER}"
 echo "Target Instance:  ${INSTANCE_ID} (${REGION})"
 echo "============================================================"
 
