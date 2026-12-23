@@ -1,5 +1,5 @@
 aws_region          = "ap-south-1"
-github_repository   = "sorcerer-ares/Dev-x-Platform"
+github_repository   = "sorcerer-ares/Ephemeral-Platform"
 ecr_repository_name = "ephemeral-platform"
 cluster_name        = "ephemeral-preview"
 instance_type       = "t3.small"

@@ -7,7 +7,7 @@ variable "aws_region" {
 variable "github_repository" {
   description = "GitHub repository formatted as owner/repo"
   type        = string
-  default     = "sorcerer-ares/Dev-x-Platform"
+  default     = "sorcerer-ares/Ephemeral-Platform"
 }
 
 variable "ecr_repository_name" {
